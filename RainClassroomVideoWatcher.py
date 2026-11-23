@@ -6,6 +6,7 @@
 
 import sys
 import string
+import struct
 import time
 import asyncio
 import logging
@@ -68,6 +69,7 @@ class RainClassroomClient:
         cookies['csrftoken'] = csrf_token
         # cookies["xtbz"] = xtbz
         self._session = httpx.AsyncClient(headers=headers, cookies=cookies,
+            timeout=httpx.Timeout(60.0, connect=15.0),
             limits=httpx.Limits(max_connections=2, keepalive_expiry=60))
 
         self._logger.info(f"{self._authority=}, {session_id=}, {csrf_token=}, {xtbz=}")
@@ -181,17 +183,88 @@ class RainClassroomClient:
         self._logger.debug(f"查询视频{video_id}观看进度成功，"+msg)
         return data
 
-    async def send_video_logs(self, logs: list[dict]) -> dict:
-        """发送视频观看日志"""
-        response = await self._session.post(f"https://{self._authority}/video-log/heartbeat/",
-            json={"heart_data": logs})
-        data: dict = response.json()
-        if not response.is_success:
-            msg = ("发送视频观看日志发生错误，"
-                f"HTTP响应状态为 {response.status_code} {response.reason_phrase}，业务响应为 {data}")
-            self._logger.critical(msg); raise RuntimeError(msg)
-        self._logger.debug("发送视频观看日志成功")
-        return data
+    async def query_video_playurl(self, ccid: str, provider: str = "cc") -> str:
+        """查询视频播放地址"""
+        data = await self._get("/api/open/audiovideo/playurl",
+            params=dict(video_id=ccid, provider=provider, file_type=1, is_single=0,
+                domain=self._authority),
+            keys=('data', 'playurl'), s=f"查询视频{ccid}播放地址")
+        sources: dict[str, list[str]] = data.get('sources') or dict()
+        for quality in ('quality10', 'quality20'):
+            if sources.get(quality):
+                return sources[quality][0]
+        for urls in sources.values():
+            if urls:
+                return urls[0]
+        raise RuntimeError(f"查询视频{ccid}播放地址发生错误，未找到可用播放地址")
+
+    @staticmethod
+    def _parse_mp4_duration(buffer: bytes) -> Optional[float]:
+        """解析 MP4 的 mvhd 盒以获取视频时长（秒）"""
+        index = buffer.find(b'mvhd')
+        if index < 0:
+            return None
+        try:
+            version = buffer[index+4]
+            if version == 0:
+                timescale, duration = struct.unpack('>II', buffer[index+16:index+24])
+            else:
+                timescale = struct.unpack('>I', buffer[index+24:index+28])[0]
+                duration = struct.unpack('>Q', buffer[index+28:index+36])[0]
+        except struct.error:
+            return None
+        return duration / timescale if timescale else None
+
+    async def query_video_duration(self, url: str) -> Optional[float]:
+        """通过读取 MP4 的 moov/mvhd 获取视频时长（秒）"""
+        async with httpx.AsyncClient(timeout=30) as client:
+
+            async def read(headers: dict) -> tuple[Optional[bytes], str]:
+                async with client.stream("GET", url, headers=headers) as response:
+                    if not response.is_success:
+                        self._logger.warning(
+                            f"读取视频时长发生错误，HTTP响应状态为 {response.status_code} {response.reason_phrase}")
+                        return None, ""
+                    buffer = bytearray()
+                    async for chunk in response.aiter_bytes(65536):
+                        buffer.extend(chunk)
+                        if len(buffer) >= 262144:
+                            break
+                    return bytes(buffer), response.headers.get("Content-Range", "")
+
+            buffer, content_range = await read({"Range": "bytes=0-262143"})
+            if buffer is None:
+                return None
+            duration = self._parse_mp4_duration(buffer)
+            if duration:
+                return duration
+            # moov 位于文件末尾时读取尾部数据
+            try:
+                total = int(content_range.rsplit('/', 1)[-1])
+            except ValueError:
+                return None
+            if total <= 0:
+                return None
+            buffer, _ = await read({"Range": f"bytes={max(0, total-262144)}-{total-1}"})
+            return self._parse_mp4_duration(buffer) if buffer else None
+
+    async def send_video_logs(self, logs: list[dict], chunk_size: int = 100) -> list[dict]:
+        """分片发送视频观看日志"""
+        results = list()
+        for index in range(0, len(logs), chunk_size):
+            response = await self._session.post(f"https://{self._authority}/video-log/heartbeat/",
+                json={"heart_data": logs[index:index+chunk_size]})
+            data: dict = response.json()
+            if not response.is_success:
+                msg = ("发送视频观看日志发生错误，"
+                    f"HTTP响应状态为 {response.status_code} {response.reason_phrase}，业务响应为 {data}")
+                self._logger.critical(msg); raise RuntimeError(msg)
+            if data.get('code') not in (None, 0, 200):
+                self._logger.debug(f"发送视频观看日志返回 {data.get('code')} {data.get('message')}")
+            results.append(data)
+            await asyncio.sleep(0.2)
+        self._logger.debug(f"发送视频观看日志成功，共{len(logs)}条")
+        return results
 
 
 ####################################################################################################
@@ -334,6 +407,7 @@ class RainClassroomVideoWatcher(RainClassroomClient):
         super().__init__(authority, session_id, csrf_token, xtbz, logging_level)
         self.classroom_id = classroom_id
         self.timedelta = timedelta
+        self._video_durations: dict[int, float] = dict()
 
     ################################################################################################
 
@@ -382,21 +456,54 @@ class RainClassroomVideoWatcher(RainClassroomClient):
                 self.user_id, self.course_id, self.classroom_id, leaf['id'])
             for leaf in leafs))
 
+    async def batch_query_video_durations(self,
+        leafs: Sequence[dict], progresses: Sequence[dict | None],
+    ) -> list[float]:
+        """批量获取视频时长，观看进度中不存在时从视频文件读取"""
+        async def one(leaf: dict, progress: Optional[dict]) -> float:
+            video_id = leaf['id']
+            if video_id in self._video_durations:
+                return self._video_durations[video_id]
+            duration = (progress or dict()).get("video_length") or 0
+            if not duration:
+                ccid = leaf["content_info"]["media"]["ccid"]
+                for attempt in range(1, 4):
+                    try:
+                        url = await self.query_video_playurl(ccid)
+                        duration = await self.query_video_duration(url) or 0
+                        break
+                    except Exception as e:
+                        if attempt < 3:
+                            self._logger.warning(f"获取视频{video_id}时长失败，第{attempt}次重试，{e}")
+                            await asyncio.sleep(attempt)
+                        else:
+                            self._logger.warning(f"获取视频{video_id}时长失败，{e}")
+                            duration = 0
+                if duration:
+                    self._logger.debug(f"获取视频{video_id}时长成功，{duration:.1f}秒")
+                    self._video_durations[video_id] = duration
+            return duration
+        return await asyncio.gather(*tuple(one(leaf, progress)
+            for leaf, progress in zip(leafs, progresses)))
+
     async def batch_send_video_logs(self,
-        leafs: Sequence[dict], progresses: Optional[Sequence[dict]] = None, default: dict = dict(),
-    ) -> list[dict]:
+        leafs: Sequence[dict], durations: Sequence[float],
+    ) -> list:
         """批量发送视频观看日志"""
-        if progresses is None:
-            progresses = [default] * len(leafs)
-        return await asyncio.gather(*tuple(
+        results = await asyncio.gather(*tuple(
             self.send_video_logs(RainClassroomVideoLog.build_video_logs(
                 user_id=self.user_id, course_id=self.course_id,
                 classroom_id=self.classroom_id,
                 video_id=leaf['id'], sku_id=leaf["sku_id"],
                 cc_id=leaf["content_info"]["media"]["ccid"],
-                duration=(progress or default).get("video_length", 0),
+                duration=duration,
                 timestamp=int(time.time_ns()/1000000)-self.timedelta*1000))
-            for leaf, progress in zip(leafs, progresses)))
+            for leaf, duration in zip(leafs, durations)),
+            return_exceptions=True)
+        for leaf, result in zip(leafs, results):
+            if isinstance(result, Exception):
+                self._logger.warning(f"发送视频{leaf['id']}观看日志发生错误，{result}")
+        return results
 
     ################################################################################################
 
@@ -412,6 +519,7 @@ class RainClassroomVideoWatcher(RainClassroomClient):
         self._logger.info(f"获取章节和节点完成，共{len(chapters_leafs)}节点，共{len(videos)}视频")
 
         retry = 0
+        durations = [0] * len(videos)
         while retry <= 3:
 
             # 未完成观看的视频需要视频信息
@@ -419,12 +527,15 @@ class RainClassroomVideoWatcher(RainClassroomClient):
                 self._logger.info("获取章节节点开始")
                 videos = await self.batch_query_leaf(videos)
                 self._logger.info(f"获取章节节点完成，共{len(videos)}视频")
+                self._logger.info("获取视频时长开始")
+                durations = await self.batch_query_video_durations(videos, progresses)
+                self._logger.info("获取视频时长完成")
                 await self.sleep(2+len(videos))
 
             # 第1次仅查询视频观看进度
             if retry >= 1:
                 self._logger.info(f"发送视频观看日志开始，共{len(videos)}视频")
-                await self.batch_send_video_logs(videos, progresses)
+                await self.batch_send_video_logs(videos, durations)
                 self._logger.info("发送视频观看日志完成")
                 await self.sleep(2+len(videos))
 
@@ -432,8 +543,8 @@ class RainClassroomVideoWatcher(RainClassroomClient):
             self._logger.info(f"第{retry}次获取视频观看进度开始")
             progresses = await self.batch_query_video_watch_progress(videos)
             # 仅获得未完成视频
-            videos_progresses = tuple((leaf, progress)
-                for leaf, progress in zip(videos, progresses)
+            videos_progresses = tuple((leaf, progress, duration)
+                for leaf, progress, duration in zip(videos, progresses, durations)
                 if progress is None or not bool(progress["completed"]))
                 # if progress is None or progress["rate"] < 1)
 
@@ -443,7 +554,7 @@ class RainClassroomVideoWatcher(RainClassroomClient):
                 break
             # 有未完成视频
             else:
-                videos, progresses = zip(*videos_progresses)
+                videos, progresses, durations = zip(*videos_progresses)
                 self._logger.info(f"获取视频观看进度完成，共{len(videos)}视频未完成")
 
         # 超过重试次数仍有未完成视频
